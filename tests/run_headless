@@ -434,6 +434,8 @@ done
 
 . ./headless/modifier_aliases.sh
 
+. ./headless/socket_self_heal.sh
+
 echo ""
 echo "== Withdrawn windows =="
 
