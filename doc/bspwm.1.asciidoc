@@ -1127,6 +1127,8 @@ Environment Variables
 
 'BSPWM_SOCKET'::
 	The path of the socket used for the communication between *bspc* and *bspwm*. If it isn't defined, then the following path is used: '$XDG_RUNTIME_DIR/bspwm<host_name>_<display_number>_<screen_number>-socket' (falling back to '/tmp/bspwm<host_name>_<display_number>_<screen_number>-socket' when '$XDG_RUNTIME_DIR' is unset).
++
+If the socket path is removed while *bspwm* is running, *bspwm* binds it again as soon as it notices (it watches the socket's directory). Sending *SIGUSR1* to *bspwm* forces the same rebind by hand.
 
 Contributors
 ------------

@@ -31,6 +31,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -126,6 +127,73 @@ static void preserve_state_file(const char *state_path)
 
 	fclose(dst);
 	fclose(src);
+}
+
+/* Set by SIGUSR1: rebind the control socket at the top of the event loop. */
+static volatile sig_atomic_t rebind_requested;
+
+/* Create, bind and listen on a fresh control socket at addr->sun_path,
+ * replacing whatever entry is there. Returns the fd, or -1 with errno set. */
+static int bind_control_socket(struct sockaddr_un *addr)
+{
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd == -1) {
+		return -1;
+	}
+	unlink(addr->sun_path);
+	if (bind(fd, (struct sockaddr *) addr, sizeof(*addr)) == -1) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+	chmod(addr->sun_path, 0600);
+	if (listen(fd, SOMAXCONN) == -1) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+	fcntl(fd, F_SETFD, FD_CLOEXEC | fcntl(fd, F_GETFD));
+	return fd;
+}
+
+/* The listening socket outlives its filesystem name: if something unlinks
+ * the path (a cleaner sweeping $XDG_RUNTIME_DIR or /tmp, a stray rm), bspwm
+ * keeps running but no bspc can reach it, so every keybind that calls bspc
+ * dies and the only way back used to be ending the session. Bind a new
+ * socket at the same path and swap it into the event loop. */
+static void rebind_control_socket(int *sock_fd, struct sockaddr_un *addr)
+{
+	int fd = bind_control_socket(addr);
+	if (fd == -1) {
+		warn("Couldn't recreate the control socket %s: %s\n", addr->sun_path, strerror(errno));
+		return;
+	}
+	epoll_ctl(epoll_fd, EPOLL_CTL_DEL, *sock_fd, NULL);
+	close(*sock_fd);
+	*sock_fd = fd;
+	struct epoll_event ev = {.events = EPOLLIN, .data.fd = fd};
+	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev);
+	warn("Recreated the control socket %s.\n", addr->sun_path);
+}
+
+/* True if the queued inotify events report that name left its directory. */
+static bool socket_name_removed(int inotify_fd, const char *name)
+{
+	char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+	bool removed = false;
+	ssize_t len;
+	while ((len = read(inotify_fd, buf, sizeof(buf))) > 0) {
+		for (char *p = buf; p < buf + len; ) {
+			struct inotify_event *ev = (struct inotify_event *) p;
+			if (ev->len > 0 && strcmp(ev->name, name) == 0) {
+				removed = true;
+			}
+			p += sizeof(struct inotify_event) + ev->len;
+		}
+	}
+	return removed;
 }
 
 int main(int argc, char *argv[])
@@ -263,26 +331,30 @@ int main(int argc, char *argv[])
 		sock_fd = -1;
 	}
 
-	{
-		sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	sock_fd = bind_control_socket(&sock_address);
+	if (sock_fd == -1) {
+		err("Couldn't set up the socket %s: %s\n", socket_path, strerror(errno));
+	}
+	socket_path_set = true;
 
-		if (sock_fd == -1) {
-			err("Couldn't create the socket.\n");
+	/* Watch the socket's directory so a removed path is rebound on the spot
+	 * (see rebind_control_socket). Best effort: without inotify, SIGUSR1
+	 * still triggers the same rebind by hand. */
+	int inotify_fd = -1;
+	const char *socket_name = NULL;
+	char *slash = strrchr(socket_path, '/');
+	if (slash != NULL) {
+		/* socket_path and socket_dir have the same size, so this fits */
+		char socket_dir[MAXLEN];
+		size_t dir_len = (slash == socket_path) ? 1 : (size_t) (slash - socket_path);
+		memcpy(socket_dir, socket_path, dir_len);
+		socket_dir[dir_len] = '\0';
+		socket_name = slash + 1;
+		inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+		if (inotify_fd != -1 && inotify_add_watch(inotify_fd, socket_dir, IN_DELETE | IN_MOVED_FROM) == -1) {
+			close(inotify_fd);
+			inotify_fd = -1;
 		}
-
-		unlink(socket_path);
-
-		if (bind(sock_fd, (struct sockaddr *) &sock_address, sizeof(sock_address)) == -1) {
-			err("Couldn't bind a name to the socket.\n");
-		}
-
-		chmod(socket_path, 0600);
-
-		if (listen(sock_fd, SOMAXCONN) == -1) {
-			err("Couldn't listen to the socket.\n");
-		}
-
-		socket_path_set = true;
 	}
 
 	/* Hand the path to everything we spawn (config file, keybinds, rules).
@@ -290,8 +362,6 @@ int main(int argc, char *argv[])
 	 * backend names the Xwayland display while this socket is named after the
 	 * Wayland one: every bspc in the config failed to connect. */
 	setenv(SOCKET_ENV_VAR, socket_path, true);
-
-	fcntl(sock_fd, F_SETFD, FD_CLOEXEC | fcntl(sock_fd, F_GETFD));
 
 	epoll_fd = epoll_create1(EPOLL_CLOEXEC);
 	if (epoll_fd == -1) {
@@ -304,6 +374,10 @@ int main(int argc, char *argv[])
 	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, sock_fd, &ep_ev);
 	ep_ev.data.fd = dpy_fd;
 	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, dpy_fd, &ep_ev);
+	if (inotify_fd != -1) {
+		ep_ev.data.fd = inotify_fd;
+		epoll_ctl(epoll_fd, EPOLL_CTL_ADD, inotify_fd, &ep_ev);
+	}
 
 	struct sigaction sigact;
 	sigact.sa_handler = sig_handler;
@@ -314,6 +388,7 @@ int main(int argc, char *argv[])
 	sigaction(SIGHUP, &sigact, NULL);
 	sigaction(SIGTERM, &sigact, NULL);
 	sigaction(SIGPIPE, &sigact, NULL);
+	sigaction(SIGUSR1, &sigact, NULL);
 	run_config(run_level);
 	backend_grab_keys();
 	running = true;
@@ -322,6 +397,11 @@ int main(int argc, char *argv[])
 	struct epoll_event ep_events[MAX_EPOLL_EVENTS];
 
 	while (running) {
+
+		if (rebind_requested) {
+			rebind_requested = 0;
+			rebind_control_socket(&sock_fd, &sock_address);
+		}
 
 		backend_flush();
 
@@ -355,7 +435,15 @@ int main(int argc, char *argv[])
 			if (handled)
 				continue;
 
-			if (fd == sock_fd) {
+			if (fd == inotify_fd) {
+				/* Our own rebind unlinks the path too: only act if it is
+				 * still gone once the queued events are read. */
+				struct stat sb;
+				if (socket_name_removed(inotify_fd, socket_name) &&
+				    lstat(sock_address.sun_path, &sb) == -1 && errno == ENOENT) {
+					rebind_control_socket(&sock_fd, &sock_address);
+				}
+			} else if (fd == sock_fd) {
 				cli_fd = accept(sock_fd, NULL, 0);
 				if (cli_fd > 0) {
 					struct ucred cred;
@@ -593,5 +681,7 @@ void sig_handler(int sig)
 			;
 	} else if (sig == SIGINT || sig == SIGHUP || sig == SIGTERM) {
 		running = 0;
+	} else if (sig == SIGUSR1) {
+		rebind_requested = 1;
 	}
 }

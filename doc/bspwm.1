@@ -2,12 +2,12 @@
 .\"     Title: bspwm
 .\"    Author: [see the "Author" section]
 .\" Generator: DocBook XSL Stylesheets vsnapshot <http://docbook.sf.net/>
-.\"      Date: 09/21/2026
+.\"      Date: 12/02/2026
 .\"    Manual: Bspwm Manual
-.\"    Source: Bspwm v1.6.3
+.\"    Source: Bspwm v1.6.3-2-g4e6da37
 .\"  Language: English
 .\"
-.TH "BSPWM" "1" "09/21/2026" "Bspwm v1\&.6\&.3" "Bspwm Manual"
+.TH "BSPWM" "1" "12/02/2026" "Bspwm v1\&.6\&.3\-2\-g4e6da37" "Bspwm Manual"
 .\" -----------------------------------------------------------------
 .\" * Define some portability stuff
 .\" -----------------------------------------------------------------
@@ -1935,6 +1935,16 @@ and
 when
 \fI$XDG_RUNTIME_DIR\fR
 is unset)\&.
+.sp
+If the socket path is removed while
+\fBbspwm\fR
+is running,
+\fBbspwm\fR
+binds it again as soon as it notices (it watches the socket\(cqs directory)\&. Sending
+\fBSIGUSR1\fR
+to
+\fBbspwm\fR
+forces the same rebind by hand\&.
 .RE
 .SH "CONTRIBUTORS"
 .sp
